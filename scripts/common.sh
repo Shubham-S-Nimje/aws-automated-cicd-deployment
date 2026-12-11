@@ -14,6 +14,7 @@ ENV_FILE="${ENV_FILE:-$DEPLOY_DIR/app.env}"            # database settings (neve
 HOST_PORT="${HOST_PORT:-80}"                           # port the ALB sends traffic to
 CONTAINER_PORT=3000                                    # port the app listens on inside the container
 KEEP_IMAGES="${KEEP_IMAGES:-3}"                        # how many recent images to keep on disk
+RESTART_POLICY="${RESTART_POLICY:-unless-stopped}"     # Docker restart policy of the app container
 DOCKER_NETWORK="${DOCKER_NETWORK:-}"                   # optional, only needed for local testing
 
 STATE_DIR="$DEPLOY_DIR/state"     # remembers current / previous versions
@@ -77,10 +78,13 @@ start_container() {
     docker rm -f "$CONTAINER_NAME" > /dev/null
   fi
 
+  # APP_VERSION is set from the image tag so it always matches the deployed
+  # version, even if app.env also contains an APP_VERSION line.
   local args=(run -d
     --name "$CONTAINER_NAME"
-    --restart unless-stopped
+    --restart "$RESTART_POLICY"
     --env-file "$ENV_FILE"
+    -e "APP_VERSION=$tag"
     -p "$HOST_PORT:$CONTAINER_PORT")
 
   # Show the server's hostname on the dashboard unless app.env sets a name.

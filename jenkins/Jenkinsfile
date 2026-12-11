@@ -29,7 +29,7 @@ pipeline {
         booleanParam(
             name: 'SIMULATE_FAILURE',
             defaultValue: false,
-            description: 'DEMO ONLY: start the new version with an invalid database host so validation fails and the automatic rollback runs.'
+            description: 'DEMO ONLY: the new version passes the pre-check, then goes live with an invalid database host, so validation fails and the automatic rollback runs.'
         )
     }
 
@@ -83,15 +83,22 @@ pipeline {
         stage('Deploy and Validate') {
             steps {
                 script {
-                    def touched = []   // servers where this build changed the container
+                    def touched = []   // servers where this build changed the live container
                     withCredentials([sshUserPrivateKey(credentialsId: env.SSH_CREDENTIALS_ID,
                                                        keyFileVariable: 'SSH_KEY',
                                                        usernameVariable: 'SSH_USER')]) {
                         try {
                             for (server in serverList()) {
                                 stage("Deploy: ${server}") {
-                                    touched << server
-                                    deployTo(server)
+                                    def status = deployTo(server)
+                                    if (status == 3) {
+                                        // Rejected before going live: the running container was not changed.
+                                        error("Version ${env.IMAGE_TAG} was rejected on ${server} before going live; the running version was not changed.")
+                                    }
+                                    touched << server   // the live container may have changed
+                                    if (status != 0) {
+                                        error("deploy.sh failed on ${server} (exit code ${status}).")
+                                    }
                                 }
                                 stage("Validate: ${server}") {
                                     validate(server)
@@ -113,7 +120,10 @@ pipeline {
                                     error("Rollback failed on: ${rollbackErrors.join(', ')}. Manual action needed.")
                                 }
                             }
-                            error("Version ${env.IMAGE_TAG} failed validation and was rolled back on: ${touched.join(', ')}")
+                            if (touched) {
+                                error("Version ${env.IMAGE_TAG} failed and was rolled back on: ${touched.join(', ')}")
+                            }
+                            error("Version ${env.IMAGE_TAG} failed before going live; no server was changed.")
                         }
                     }
                 }
@@ -131,9 +141,15 @@ pipeline {
         always {
             // Keep the Jenkins server's disk tidy: remove the builder image and
             // all but the three newest application images.
+            // If the app also runs on this server (APP_SERVERS contains localhost),
+            // Jenkins and the app share one Docker, so the old application images
+            // are left alone: deploy.sh already keeps them tidy and needs the
+            // previous version for rollback.
             sh '''
                 docker rmi "$IMAGE_NAME:build-$IMAGE_TAG" > /dev/null 2>&1 || true
-                docker images "$IMAGE_NAME" --format '{{.Repository}}:{{.Tag}}' | grep -v ':build-' | tail -n +4 | xargs -r docker rmi > /dev/null 2>&1 || true
+                if ! echo " ${APP_SERVERS:-} " | grep -Eq '[ ,](localhost|127\\.0\\.0\\.1)[ ,]'; then
+                    docker images "$IMAGE_NAME" --format '{{.Repository}}:{{.Tag}}' | grep -v ':build-' | tail -n +4 | xargs -r docker rmi > /dev/null 2>&1 || true
+                fi
                 docker image prune -f > /dev/null 2>&1 || true
             '''
         }
@@ -150,25 +166,42 @@ def serverList() {
 }
 
 // Copies the scripts and the Docker image to a server, then runs deploy.sh there.
+// Returns the exit code: 0 = new version live, 3 = rejected before going live
+// (running container unchanged), anything else = failed after the switch.
 def deployTo(String server) {
-    def failFlag = params.SIMULATE_FAILURE ? '--simulate-failure' : ''
-    withEnv(["TARGET=${server}", "FAIL_FLAG=${failFlag}"]) {
-        sh '''#!/bin/bash
+    // Always "true" or "false": Jenkins removes a variable that is set to an
+    // empty string, which made bash (set -u) fail with "unbound variable".
+    def simulate = params.SIMULATE_FAILURE ? 'true' : 'false'
+    def status = 1
+    withEnv(["TARGET=${server}", "DEPLOY_SIMULATE_FAILURE=${simulate}"]) {
+        status = sh(returnStatus: true, script: '''#!/bin/bash
             set -euo pipefail
             SSH_OPTS=(-i "$SSH_KEY" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
 
+            # Any failure in these preparation steps leaves the running container
+            # untouched, so it is reported with exit code 3 (no rollback needed).
+            unchanged() { echo "ERROR: $1. The running version on $TARGET was not changed."; exit 3; }
+
             echo ">> Copying deployment scripts to $TARGET"
-            ssh "${SSH_OPTS[@]}" "$SSH_USER@$TARGET" "mkdir -p $REMOTE_DIR/scripts"
-            scp "${SSH_OPTS[@]}" scripts/*.sh "$SSH_USER@$TARGET:$REMOTE_DIR/scripts/"
-            ssh "${SSH_OPTS[@]}" "$SSH_USER@$TARGET" "chmod +x $REMOTE_DIR/scripts/*.sh"
+            ssh "${SSH_OPTS[@]}" "$SSH_USER@$TARGET" "mkdir -p '$REMOTE_DIR/scripts'" || unchanged "Could not create $REMOTE_DIR/scripts"
+            scp "${SSH_OPTS[@]}" scripts/*.sh "$SSH_USER@$TARGET:$REMOTE_DIR/scripts/" || unchanged "Could not copy the scripts"
+            ssh "${SSH_OPTS[@]}" "$SSH_USER@$TARGET" "chmod +x '$REMOTE_DIR'/scripts/*.sh" || unchanged "Could not make the scripts executable"
 
             echo ">> Sending image $IMAGE_NAME:$IMAGE_TAG to $TARGET"
-            docker save "$IMAGE_NAME:$IMAGE_TAG" | gzip | ssh "${SSH_OPTS[@]}" "$SSH_USER@$TARGET" "gunzip | docker load"
+            docker save "$IMAGE_NAME:$IMAGE_TAG" | gzip | ssh "${SSH_OPTS[@]}" "$SSH_USER@$TARGET" "gunzip | docker load" \
+                || unchanged "Could not transfer the image"
 
-            echo ">> Running deploy.sh on $TARGET"
-            ssh "${SSH_OPTS[@]}" "$SSH_USER@$TARGET" "DEPLOY_DIR=$REMOTE_DIR $REMOTE_DIR/scripts/deploy.sh $IMAGE_TAG $FAIL_FLAG"
-        '''
+            # Pass --simulate-failure only when the parameter is ticked.
+            DEPLOY_ARGS="$IMAGE_TAG"
+            if [[ "${DEPLOY_SIMULATE_FAILURE:-false}" == "true" ]]; then
+                DEPLOY_ARGS="$DEPLOY_ARGS --simulate-failure"
+            fi
+
+            echo ">> Running deploy.sh $DEPLOY_ARGS on $TARGET"
+            ssh "${SSH_OPTS[@]}" "$SSH_USER@$TARGET" "DEPLOY_DIR='$REMOTE_DIR' '$REMOTE_DIR/scripts/deploy.sh' $DEPLOY_ARGS"
+        ''')
     }
+    return status
 }
 
 // Runs health-check.sh on the server: the new version must be healthy AND
