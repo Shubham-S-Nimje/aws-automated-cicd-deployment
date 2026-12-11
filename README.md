@@ -383,3 +383,4 @@ Quick local health check: `curl -i http://localhost:3000/api/health`
 | End-to-end pipeline, load balancing, failover and rollback on AWS | ⏳ Pending, see testing guide T4–T9 |
 
 Update this table as each AWS test is completed.
+<!-- GitHub webhook automatic deployment verification test -->
