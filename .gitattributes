@@ -1,0 +1,7 @@
+# Shell scripts and the Jenkinsfile run on Linux: always store them with LF line
+# endings, even when committed from Windows (CRLF breaks bash scripts).
+*.sh        text eol=lf
+Jenkinsfile text eol=lf
+Dockerfile  text eol=lf
+
+*.png binary

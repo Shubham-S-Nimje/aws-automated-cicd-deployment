@@ -1,0 +1,24 @@
+# Files that should never be sent to the Docker build.
+# (This file sits in the build context root: the application folder.)
+
+# Installed and built inside the image instead
+node_modules
+.next
+out
+
+# Secrets: environment values are passed at runtime, never baked into the image
+.env
+.env.*
+!.env.example
+
+# Not needed in the image
+*.log
+npm-debug.log*
+.git
+.gitignore
+.dockerignore
+.vscode
+.idea
+.DS_Store
+Thumbs.db
+README.md

@@ -1,0 +1,197 @@
+// =============================================================================
+// Jenkins pipeline - Deployment Manager
+//
+// Flow: GitHub push -> checkout -> build app -> build Docker image ->
+//       for each EC2 server, one at a time: deploy -> validate
+//       -> if any validation fails: roll back every server touched in this build
+//
+// One-time Jenkins setup (details in jenkins/README.md):
+//   * Global environment variable APP_SERVERS = private IPs of the EC2 app
+//     servers, separated by spaces, e.g. "172.31.10.11 172.31.20.22"
+//   * "SSH Username with private key" credential with id "ec2-app-ssh-key"
+// =============================================================================
+
+pipeline {
+    agent any
+
+    triggers {
+        githubPush()  // run when GitHub sends a push webhook
+    }
+
+    options {
+        disableConcurrentBuilds()  // never run two deployments at the same time
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+        timeout(time: 30, unit: 'MINUTES')
+        timestamps()
+    }
+
+    parameters {
+        booleanParam(
+            name: 'SIMULATE_FAILURE',
+            defaultValue: false,
+            description: 'DEMO ONLY: start the new version with an invalid database host so validation fails and the automatic rollback runs.'
+        )
+    }
+
+    environment {
+        IMAGE_NAME         = 'deployment-manager'
+        SSH_CREDENTIALS_ID = 'ec2-app-ssh-key'
+        REMOTE_DIR         = '/opt/deployment-manager'
+        HEALTH_URL         = 'http://localhost/api/health'
+        HEALTH_ATTEMPTS    = '12'   // 12 attempts x 5 s = up to 1 minute
+        HEALTH_INTERVAL    = '5'
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+                script {
+                    def shortCommit = sh(script: 'git rev-parse --short HEAD', returnStdout: true).trim()
+                    // The image tag is also the version shown by /api/health, e.g. "15-a1b2c3d".
+                    env.IMAGE_TAG = "${env.BUILD_NUMBER}-${shortCommit}"
+                }
+                echo "Building version ${env.IMAGE_TAG}"
+            }
+        }
+
+        stage('Check Configuration') {
+            steps {
+                script {
+                    if (!env.APP_SERVERS?.trim()) {
+                        error('APP_SERVERS is not set. Add it under Manage Jenkins > System > Global properties > Environment variables.')
+                    }
+                    echo "Target servers: ${serverList()}"
+                }
+                sh 'docker --version'
+            }
+        }
+
+        stage('Build Application') {
+            steps {
+                // Runs "npm ci" and "npm run build" inside the Dockerfile's builder stage.
+                sh 'docker build -f docker/Dockerfile --target builder -t "$IMAGE_NAME:build-$IMAGE_TAG" application'
+            }
+        }
+
+        stage('Build Docker Image') {
+            steps {
+                sh 'docker build -f docker/Dockerfile --build-arg APP_VERSION="$IMAGE_TAG" -t "$IMAGE_NAME:$IMAGE_TAG" application'
+            }
+        }
+
+        stage('Deploy and Validate') {
+            steps {
+                script {
+                    def touched = []   // servers where this build changed the container
+                    withCredentials([sshUserPrivateKey(credentialsId: env.SSH_CREDENTIALS_ID,
+                                                       keyFileVariable: 'SSH_KEY',
+                                                       usernameVariable: 'SSH_USER')]) {
+                        try {
+                            for (server in serverList()) {
+                                stage("Deploy: ${server}") {
+                                    touched << server
+                                    deployTo(server)
+                                }
+                                stage("Validate: ${server}") {
+                                    validate(server)
+                                }
+                            }
+                        } catch (err) {
+                            echo "Deployment or validation FAILED: ${err.message}"
+                            stage('Rollback') {
+                                def rollbackErrors = []
+                                for (server in touched.reverse()) {
+                                    try {
+                                        rollback(server)
+                                    } catch (rollbackErr) {
+                                        rollbackErrors << server
+                                        echo "Rollback FAILED on ${server}: ${rollbackErr.message}"
+                                    }
+                                }
+                                if (rollbackErrors) {
+                                    error("Rollback failed on: ${rollbackErrors.join(', ')}. Manual action needed.")
+                                }
+                            }
+                            error("Version ${env.IMAGE_TAG} failed validation and was rolled back on: ${touched.join(', ')}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "SUCCESS: version ${env.IMAGE_TAG} is deployed and healthy on all servers."
+        }
+        failure {
+            echo "FAILURE: see the stage logs above. Servers were rolled back where a rollback target existed."
+        }
+        always {
+            // Keep the Jenkins server's disk tidy: remove the builder image and
+            // all but the three newest application images.
+            sh '''
+                docker rmi "$IMAGE_NAME:build-$IMAGE_TAG" > /dev/null 2>&1 || true
+                docker images "$IMAGE_NAME" --format '{{.Repository}}:{{.Tag}}' | grep -v ':build-' | tail -n +4 | xargs -r docker rmi > /dev/null 2>&1 || true
+                docker image prune -f > /dev/null 2>&1 || true
+            '''
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Helper functions
+// ----------------------------------------------------------------------------
+
+// "a, b  c" -> ["a", "b", "c"]
+def serverList() {
+    return env.APP_SERVERS.trim().split(/[\s,]+/) as List
+}
+
+// Copies the scripts and the Docker image to a server, then runs deploy.sh there.
+def deployTo(String server) {
+    def failFlag = params.SIMULATE_FAILURE ? '--simulate-failure' : ''
+    withEnv(["TARGET=${server}", "FAIL_FLAG=${failFlag}"]) {
+        sh '''#!/bin/bash
+            set -euo pipefail
+            SSH_OPTS=(-i "$SSH_KEY" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
+
+            echo ">> Copying deployment scripts to $TARGET"
+            ssh "${SSH_OPTS[@]}" "$SSH_USER@$TARGET" "mkdir -p $REMOTE_DIR/scripts"
+            scp "${SSH_OPTS[@]}" scripts/*.sh "$SSH_USER@$TARGET:$REMOTE_DIR/scripts/"
+            ssh "${SSH_OPTS[@]}" "$SSH_USER@$TARGET" "chmod +x $REMOTE_DIR/scripts/*.sh"
+
+            echo ">> Sending image $IMAGE_NAME:$IMAGE_TAG to $TARGET"
+            docker save "$IMAGE_NAME:$IMAGE_TAG" | gzip | ssh "${SSH_OPTS[@]}" "$SSH_USER@$TARGET" "gunzip | docker load"
+
+            echo ">> Running deploy.sh on $TARGET"
+            ssh "${SSH_OPTS[@]}" "$SSH_USER@$TARGET" "DEPLOY_DIR=$REMOTE_DIR $REMOTE_DIR/scripts/deploy.sh $IMAGE_TAG $FAIL_FLAG"
+        '''
+    }
+}
+
+// Runs health-check.sh on the server: the new version must be healthy AND
+// report the version that was just deployed.
+def validate(String server) {
+    withEnv(["TARGET=${server}"]) {
+        sh '''#!/bin/bash
+            set -euo pipefail
+            echo ">> Validating $IMAGE_TAG on $TARGET"
+            ssh -i "$SSH_KEY" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 "$SSH_USER@$TARGET" \
+                "$REMOTE_DIR/scripts/health-check.sh $HEALTH_URL $HEALTH_ATTEMPTS $HEALTH_INTERVAL $IMAGE_TAG"
+        '''
+    }
+}
+
+// Runs rollback.sh on the server to restore the previous working version.
+def rollback(String server) {
+    withEnv(["TARGET=${server}"]) {
+        sh '''#!/bin/bash
+            set -euo pipefail
+            echo ">> Rolling back $TARGET"
+            ssh -i "$SSH_KEY" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 "$SSH_USER@$TARGET" \
+                "DEPLOY_DIR=$REMOTE_DIR $REMOTE_DIR/scripts/rollback.sh"
+        '''
+    }
+}
